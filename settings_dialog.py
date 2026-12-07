@@ -20,7 +20,7 @@ from keybindings import ACTIONS, KeyBindings
 import red_letter
 import supplied_words
 import updater
-from theme import THEME_PRESETS, Theme, ThemeConfig
+from theme import THEME_PRESETS, Theme
 
 # Slider goes from 0 (Small) to 100 (Large); these map to the underlying text_size_percent range.
 MIN_TEXT_SIZE_PERCENT = 3.0
@@ -197,7 +197,8 @@ class SettingsDialog(QDialog):
         ):
             appearance_row.addLayout(self._make_swatch_control(field, label_text))
         appearance_row.addStretch()
-        reset_theme_button = QPushButton('Reset to default')
+        reset_theme_button = QPushButton('Reset (match system)')
+        reset_theme_button.setToolTip('Use the Default colors in light mode and Dark in dark mode,\nfollowing your system setting.')
         reset_theme_button.setStyleSheet(self.theme.ghost_button_style)
         reset_theme_button.clicked.connect(self._on_reset_theme)
         appearance_row.addWidget(reset_theme_button, alignment=Qt.AlignmentFlag.AlignBottom)
@@ -440,9 +441,9 @@ class SettingsDialog(QDialog):
         self._update_preview()
 
     def _on_reset_theme(self):
-        default_config = ThemeConfig()
-        self.theme.apply(default_config)
-        default_config.save()
+        # Back to the out-of-the-box behavior: Default in light mode, Dark in dark mode,
+        # following the OS setting live.
+        self.theme.follow_system()
         self._update_swatch_buttons()
         self._update_preview()
 

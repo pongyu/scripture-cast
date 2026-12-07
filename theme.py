@@ -1,19 +1,26 @@
 """Visual constants for the control panel, translated from the "Industry" design
 system's tokens (blueprint/wireframe cards, muted blue accent, Barlow fonts) into
-Qt stylesheet values. Light theme only.
+Qt stylesheet values.
 
 The base palette (bg/surface/text/accent) is user-configurable at runtime via
 ThemeConfig — see settings_dialog.py's Appearance section. Everything else (shades,
 QSS strings) is derived from those four colors by the Theme class and recomputed
 whenever the config changes, so already-built widgets can be restyled live.
+
+Until the user picks their own colors (no saved theme_config.json), the theme follows
+the OS light/dark setting — 'Default' in light mode, 'Dark' in dark mode — and switches
+live if the OS setting changes. The derived colors are also pushed into the app-wide
+QPalette, so widgets without an explicit stylesheet (dialog backgrounds, tab labels,
+plain QLabels, message boxes) match the theme instead of the OS's own dark/light
+palette — otherwise a light theme on a dark-mode OS renders dark text on dark dialogs.
 """
 import json
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtGui import QColor, QGuiApplication, QPalette
 
 from paths import app_data_dir
 
@@ -155,6 +162,20 @@ class ThemeConfig:
         CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
         CONFIG_PATH.write_text(json.dumps(asdict(self), indent=2))
 
+    @staticmethod
+    def is_saved() -> bool:
+        """Whether the user has ever picked their own colors. When not, the theme
+        follows the OS light/dark setting instead (see Theme.attach_to_app)."""
+        return CONFIG_PATH.exists()
+
+    @staticmethod
+    def clear_saved():
+        """Forget the user's saved colors, returning to following the OS light/dark setting."""
+        try:
+            CONFIG_PATH.unlink()
+        except FileNotFoundError:
+            pass
+
 
 # Built-in color presets, offered in the Appearance tab alongside manual swatch picking.
 # Each entry sets every ThemeConfig field, so applying one fully replaces the palette
@@ -201,12 +222,110 @@ class Theme(QObject):
     def __init__(self, config: ThemeConfig):
         super().__init__()
         self.config = config
+        # True while there are no user-saved colors: the palette then tracks the OS
+        # light/dark setting. Cleared as soon as the user picks a preset or a color.
+        self.follows_system = not ThemeConfig.is_saved()
+        self._app = None
         self._recompute()
 
-    def apply(self, config: ThemeConfig):
+    def apply(self, config: ThemeConfig, follows_system: bool = False):
         self.config = config
+        self.follows_system = follows_system
         self._recompute()
+        self._apply_app_palette()
         self.changed.emit()
+
+    def attach_to_app(self, app):
+        """Hook the theme up to the running QApplication: pick Default/Dark from the OS
+        setting when following it, keep tracking OS changes live, and push the theme's
+        colors into the app-wide palette. Call once, right after creating the app and
+        before building any windows."""
+        self._app = app
+        hints = app.styleHints()
+        if hasattr(hints, 'colorSchemeChanged'):
+            hints.colorSchemeChanged.connect(self._on_system_color_scheme_changed)
+        if self.follows_system:
+            self.config = self.system_config()
+            self._recompute()
+        self._apply_app_palette()
+
+    def follow_system(self):
+        """Forget saved colors and go back to matching the OS light/dark setting."""
+        ThemeConfig.clear_saved()
+        self.follows_system = True
+        self._sync_color_scheme()  # un-pin first so the OS's real scheme can be read
+        self.apply(self.system_config(), follows_system=True)
+
+    @staticmethod
+    def system_is_dark() -> bool:
+        app = QGuiApplication.instance()
+        if app is None or not hasattr(app.styleHints(), 'colorScheme'):
+            return False
+        return app.styleHints().colorScheme() == Qt.ColorScheme.Dark
+
+    @classmethod
+    def system_config(cls) -> ThemeConfig:
+        return replace(THEME_PRESETS['Dark' if cls.system_is_dark() else 'Default'])
+
+    def _on_system_color_scheme_changed(self, _scheme):
+        # Only reported while the scheme isn't pinned, i.e. while following the OS.
+        if self.follows_system:
+            new_config = self.system_config()
+            if new_config != self.config:
+                self.apply(new_config, follows_system=True)
+
+    def _sync_color_scheme(self):
+        """While following the OS, leave Qt's color scheme alone so OS changes keep being
+        reported. With user-picked colors, pin Qt's scheme to the theme's own lightness,
+        so native-drawn parts (Windows title bars, the Windows 11 style) agree with it
+        rather than with the OS."""
+        hints = self._app.styleHints() if self._app else None
+        if hints is None or not hasattr(hints, 'setColorScheme'):
+            return
+        if self.follows_system:
+            hints.unsetColorScheme()
+        else:
+            hints.setColorScheme(Qt.ColorScheme.Dark if self.is_dark else Qt.ColorScheme.Light)
+
+    @property
+    def is_dark(self) -> bool:
+        return QColor(self.bg).lightnessF() < 0.5
+
+    def _apply_app_palette(self):
+        app = self._app
+        if app is None:
+            return
+        palette = QPalette()
+        text = QColor(self.text)
+        muted = QColor(self.text_muted)
+        for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive):
+            palette.setColor(group, QPalette.ColorRole.Window, QColor(self.bg))
+            palette.setColor(group, QPalette.ColorRole.WindowText, text)
+            palette.setColor(group, QPalette.ColorRole.Base, QColor(self.surface))
+            palette.setColor(group, QPalette.ColorRole.AlternateBase, QColor(self.bg))
+            palette.setColor(group, QPalette.ColorRole.Text, text)
+            palette.setColor(group, QPalette.ColorRole.Button, QColor(self.surface))
+            palette.setColor(group, QPalette.ColorRole.ButtonText, text)
+            palette.setColor(group, QPalette.ColorRole.ToolTipBase, QColor(self.surface))
+            palette.setColor(group, QPalette.ColorRole.ToolTipText, text)
+            palette.setColor(group, QPalette.ColorRole.PlaceholderText, muted)
+            palette.setColor(group, QPalette.ColorRole.Highlight, QColor(self.text_selection_bg))
+            palette.setColor(group, QPalette.ColorRole.HighlightedText, QColor(self.text_selection_text))
+            palette.setColor(group, QPalette.ColorRole.Link, QColor(self.accent))
+            palette.setColor(group, QPalette.ColorRole.Light, QColor(_mix(self.surface, '#ffffff', 0.3)))
+            palette.setColor(group, QPalette.ColorRole.Midlight, QColor(_mix(self.surface, self.text, 0.08)))
+            palette.setColor(group, QPalette.ColorRole.Mid, QColor(self.divider))
+            palette.setColor(group, QPalette.ColorRole.Dark, QColor(_mix(self.surface, '#000000', 0.3)))
+            palette.setColor(group, QPalette.ColorRole.Shadow, QColor('#000000'))
+        for role in (
+            QPalette.ColorRole.WindowText, QPalette.ColorRole.Text,
+            QPalette.ColorRole.ButtonText, QPalette.ColorRole.PlaceholderText,
+        ):
+            palette.setColor(QPalette.ColorGroup.Disabled, role, muted)
+        for role in (QPalette.ColorRole.Window, QPalette.ColorRole.Base, QPalette.ColorRole.Button):
+            palette.setColor(QPalette.ColorGroup.Disabled, role, palette.color(QPalette.ColorGroup.Active, role))
+        self._sync_color_scheme()
+        app.setPalette(palette)
 
     def _recompute(self):
         c = self.config
@@ -215,17 +334,23 @@ class Theme(QObject):
         self.text = c.text
         self.accent = c.accent
 
-        self.accent_100 = _mix(c.accent, '#ffffff', 0.88)
+        # Tints wash the accent toward the background and "strong" accent shades push it
+        # away from it, so on a dark theme they flip direction: a pale-white tint behind
+        # light text (or dark accent text on a dark background) would be unreadable.
+        dark = QColor(c.bg).lightnessF() < 0.5
+        tint_base = c.bg if dark else '#ffffff'
+        strong_base = '#ffffff' if dark else '#000000'
+        self.accent_100 = _mix(c.accent, tint_base, 0.88)
         self.accent_600 = _mix(c.accent, '#000000', 0.08)
-        self.accent_700 = _mix(c.accent, '#000000', 0.25)
-        self.accent_800 = _mix(c.accent, '#000000', 0.45)
+        self.accent_700 = _mix(c.accent, strong_base, 0.25)
+        self.accent_800 = _mix(c.accent, strong_base, 0.45)
         self.divider = _mix(c.bg, c.text, 0.16)
         self.text_muted = _mix(c.text, c.bg, 0.4)
         # Selection/hover background: a much stronger tint than accent_100 (which is
         # nearly white and read as barely-there for selected rows/text). Kept apart
         # from accent_100 itself since that token is still used elsewhere (e.g. the
         # kicker/tag accents) where the very pale tint is correct.
-        self.selection_bg = _mix(c.accent, '#ffffff', 0.65)
+        self.selection_bg = _mix(c.accent, tint_base, 0.65 if not dark else 0.55)
         self.selection_text = self.accent_800
         # Mouse text-selection (search box, dictionary popup, drag-selecting a word
         # in a verse row): needs to read unambiguously as "this text is highlighted"

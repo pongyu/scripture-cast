@@ -67,6 +67,9 @@ def main():
     if ICON_PATH.exists():
         app.setWindowIcon(QIcon(str(ICON_PATH)))
     theme.load_fonts()
+    # Before any window is built: picks light/dark from the OS (unless the user saved
+    # their own colors) and applies the theme to the app-wide palette.
+    theme.instance.attach_to_app(app)
     bibles = discover_bibles(paths)
     window = MainWindow(bibles)
     window.show()

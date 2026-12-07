@@ -78,6 +78,8 @@ class MainWindow(QMainWindow):
         # sync with the same verses/config/version — see _sync_preview_display().
         self.preview_display = DisplayWindow(self.bible)
         self.preview_display.is_kjv = self.display.is_kjv
+        # (page_index, total_pages) from the last display.page_changed — see _style_page_nav().
+        self._page_nav_state = (0, 0)
         self.current_verses: list[Verse] = []
         # Whether the results list is currently showing text-search results (which
         # can span many books/chapters, so each row needs a book/chapter prefix) or a
@@ -527,8 +529,8 @@ class MainWindow(QMainWindow):
         # multiple screens — otherwise it'd read "1/1" for every single verse, which
         # doesn't tell the operator anything (Next/Previous still move between verses
         # regardless of this indicator, via the Bible itself rather than page-splitting).
-        self.page_indicator_label.setText(f'Part {page_index}/{total_pages}' if total_pages > 1 else '')
-        self.page_indicator_label.setStyleSheet(f'color: {THEME.text_muted}; font-size: 12px;')
+        self._page_nav_state = (page_index, total_pages)
+        self._style_page_nav()
         self.prev_page_button.setEnabled(self.display.can_go_previous())
         self.next_page_button.setEnabled(self.display.can_go_next())
         # Deferred to the next event-loop tick rather than called synchronously here:
@@ -542,6 +544,31 @@ class MainWindow(QMainWindow):
         # (not QTimer.singleShot) so a manual book/chapter change in the meantime can
         # cancel this before it fires — see _on_book_changed/_load_chapter.
         self._results_sync_timer.start(0)
+
+    def _style_page_nav(self):
+        """Styles the Prev/Part/Next row for the last page_changed state; also re-run on
+        theme changes so the "more pages" emphasis survives a theme switch."""
+        # When the current verse continues on another page, make that hard to miss:
+        # the indicator switches to a bold accent "more" cue and the Next button turns
+        # into a filled accent button, so the operator doesn't move on (or leave the
+        # congregation stuck mid-verse) without realizing there's a second screen.
+        page_index, total_pages = self._page_nav_state
+        has_more_pages = 0 < page_index < total_pages
+        if total_pages > 1:
+            text = f'Part {page_index}/{total_pages}'
+            if has_more_pages:
+                text += '  •  more on Next ▸'
+            self.page_indicator_label.setText(text)
+        else:
+            self.page_indicator_label.setText('')
+        if has_more_pages:
+            self.page_indicator_label.setStyleSheet(f'color: {THEME.accent}; font-size: 12px; font-weight: 700;')
+            self.next_page_button.setStyleSheet(THEME.primary_button_style)
+            self.next_page_button.setIcon(theme.lucide_icon('chevron-right', '#ffffff'))
+        else:
+            self.page_indicator_label.setStyleSheet(f'color: {THEME.text_muted}; font-size: 12px;')
+            self.next_page_button.setStyleSheet(THEME.flat_nav_button_style)
+            self.next_page_button.setIcon(theme.lucide_icon('chevron-right', THEME.text))
 
     def _sync_results_selection_to_display(self):
         """Keeps the results list's highlighted row following whatever's actually on
@@ -1419,10 +1446,8 @@ class MainWindow(QMainWindow):
         self.desktop_button.setStyleSheet(THEME.button_style)
         self.clear_button.setStyleSheet(THEME.danger_button_style)
         self.prev_page_button.setStyleSheet(THEME.flat_nav_button_style)
-        self.next_page_button.setStyleSheet(THEME.flat_nav_button_style)
         self.prev_page_button.setIcon(theme.lucide_icon('chevron-left', THEME.text))
-        self.next_page_button.setIcon(theme.lucide_icon('chevron-right', THEME.text))
-        self.page_indicator_label.setStyleSheet(f'color: {THEME.text_muted}; font-size: 12px;')
+        self._style_page_nav()
         self._on_output_screen_changed()
 
         self.service_list.setStyleSheet(THEME.service_list_style)
