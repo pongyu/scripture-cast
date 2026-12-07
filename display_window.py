@@ -25,6 +25,17 @@ SAMPLE_VERSE_TEXT = (
 )
 SAMPLE_VERSE_REF = f'{SAMPLE_VERSE_BOOK} {SAMPLE_VERSE_CHAPTER}:{SAMPLE_VERSE_NUMBER}'
 
+# When a long verse is word-split across pages and the last page would hold only a
+# handful of words (e.g. a lone "Amen."), it's folded back into the previous page at a
+# slightly smaller font instead — a near-empty extra page is easy for the operator to
+# miss and awkward for the congregation. A tail counts as "small" when it has at most
+# COMPACT_MAX_TAIL_WORDS words, or at most COMPACT_MAX_TAIL_RATIO of the previous page's
+# words; the font is never shrunk below COMPACT_MIN_SCALE of the configured size.
+COMPACT_MAX_TAIL_WORDS = 4
+COMPACT_MAX_TAIL_RATIO = 0.25
+COMPACT_MIN_SCALE = 0.85
+COMPACT_SCALE_STEP = 0.025
+
 
 def verse_label_style(config: DisplayConfig, height: int, theme: 'theme_module.Theme | None' = None) -> tuple[str, str, int]:
     """Compute the (text_label_css, reference_label_css, text_pixel_size) for a given
@@ -82,6 +93,9 @@ class _Chunk:
     last_verse: int
     segments: list[_Segment] = field(default_factory=list)
     is_partial: bool = False
+    # <1.0 when a small leftover tail of a word-split verse was compacted onto this
+    # page by shrinking the text slightly (see COMPACT_* above).
+    font_scale: float = 1.0
 
     @property
     def text(self) -> str:
@@ -240,6 +254,7 @@ class DisplayWindow(QWidget):
         self._padding = round(height * (0.025 if self.config.maximize_text else 0.06))
         text_css, ref_css, text_size = verse_label_style(self.config, height)
         self.text_label.setStyleSheet(text_css)
+        self._current_text_scale = 1.0
         self.reference_label.setStyleSheet(ref_css)
         # QLabel stylesheets don't update QFont, so QFontMetrics needs its own font object to
         # measure the actually-rendered size for pagination.
@@ -341,8 +356,12 @@ class DisplayWindow(QWidget):
         self._page_index = min(other._page_index, max(len(self._pages) - 1, 0))
         self._show_page()
 
-    def _fits(self, text: str, available_width: int, available_height: int) -> bool:
-        metrics = QFontMetrics(self.text_label.font())
+    def _fits(self, text: str, available_width: int, available_height: int, scale: float = 1.0) -> bool:
+        font = self.text_label.font()
+        if scale != 1.0:
+            font = QFont(font)
+            font.setPixelSize(max(round(font.pixelSize() * scale), 1))
+        metrics = QFontMetrics(font)
         bounds = metrics.boundingRect(0, 0, available_width, 0, Qt.TextFlag.TextWordWrap, text)
         # boundingRect ignores the CSS line-height we apply for readability, so scale the
         # measured height by the configured spacing to keep pagination accurate.
@@ -374,6 +393,10 @@ class DisplayWindow(QWidget):
         if current_words:
             chunks.append(' '.join(current_words))
 
+        last_scale = 1.0
+        if len(chunks) > 1:
+            chunks, last_scale = self._compact_small_tail(chunks, available_width, available_height)
+
         full_red_ranges = self._verse_red_ranges(verse)
         full_italic_ranges = self._verse_italic_ranges(verse)
         is_partial = len(chunks) > 1
@@ -394,9 +417,27 @@ class DisplayWindow(QWidget):
                 verse.book, verse.chapter, verse.verse, verse.verse,
                 segments=[segment],
                 is_partial=is_partial,
+                font_scale=last_scale if i == len(segments) - 1 else 1.0,
             )
-            for segment in segments
+            for i, segment in enumerate(segments)
         ]
+
+    def _compact_small_tail(self, chunks: list[str], available_width: int, available_height: int) -> tuple[list[str], float]:
+        """If the last word-split chunk is only a few words, try to fold it into the
+        previous chunk by shrinking that page's font a little (never below
+        COMPACT_MIN_SCALE). Returns the (possibly shortened) chunk list and the font
+        scale the final chunk should be shown at."""
+        tail_words = len(chunks[-1].split())
+        prev_words = len(chunks[-2].split())
+        if tail_words > max(COMPACT_MAX_TAIL_WORDS, round(prev_words * COMPACT_MAX_TAIL_RATIO)):
+            return chunks, 1.0
+        merged = f'{chunks[-2]} {chunks[-1]}'
+        scale = 1.0 - COMPACT_SCALE_STEP
+        while scale >= COMPACT_MIN_SCALE - 1e-9:
+            if self._fits(merged, available_width, available_height, scale):
+                return chunks[:-2] + [merged], round(scale, 3)
+            scale -= COMPACT_SCALE_STEP
+        return chunks, 1.0
 
     def _paginate(self, verses: list[Verse]) -> list[_Chunk]:
         """Split verses into pages that fit the label at the fixed display font size.
@@ -474,6 +515,7 @@ class DisplayWindow(QWidget):
         # any "(cont.) [x/y]" marker — as the real display, instead of drifting out of sync
         # once a long verse or multi-verse selection spans more than one page.
         self.content_changed.emit(page.text, ref)
+        self._apply_text_scale(page.font_scale)
         needs_rich_text = self.config.show_verse_numbers or any(s.red_ranges or s.italic_ranges for s in page.segments)
         if needs_rich_text:
             self.text_label.setTextFormat(Qt.TextFormat.RichText)
@@ -484,6 +526,20 @@ class DisplayWindow(QWidget):
         self.reference_label.setText(ref)
         if self.config.maximize_text:
             self._apply_reference_layout()
+
+    def _apply_text_scale(self, scale: float):
+        """Re-applies the verse text stylesheet at the given fraction of the configured
+        font size — only differs from 1.0 on a page that absorbed a small compacted tail.
+        Skips the stylesheet reset when nothing changed, since re-styling forces a relayout."""
+        if self._current_text_scale == scale:
+            return
+        self._current_text_scale = scale
+        text_css, _, text_size = verse_label_style(self.config, self._height)
+        if scale != 1.0:
+            text_css = text_css.replace(
+                f'font-size: {text_size}px;', f'font-size: {max(round(text_size * scale), 1)}px;'
+            )
+        self.text_label.setStyleSheet(text_css)
 
     @property
     def is_showing_desktop(self) -> bool:
